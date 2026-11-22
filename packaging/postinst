@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+# The app runs from a read-only location, so compile it once here.
+python3 -m compileall -q /usr/share/APPLaunch/apps/matrixzero >/dev/null 2>&1 || true
+for grp in video input audio; do
+    if getent group "$grp" >/dev/null && id -u pi >/dev/null 2>&1; then
+        usermod -aG "$grp" pi || true
+    fi
+done
+exit 0

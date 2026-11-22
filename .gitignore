@@ -1,0 +1,7 @@
+build/
+dist/
+*.log
+*.mp4
+*.pyc
+__pycache__/
+.venv/

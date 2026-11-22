@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MatrixZero
+Comment=Matrix chat for the Cardputer Zero
+Exec=/home/pi/.local/share/matrixzero/run
+Icon=share/images/matrixzero.png
+Terminal=false
+Categories=Network;
+StartupNotify=false
