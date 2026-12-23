@@ -15,6 +15,7 @@ from pathlib import Path
 from .cache import MessageCache
 from .names import room_title
 from .parse import Line, apply_event, display_localpart, media_label, sorted_lines
+from .sas import fix_nio_sas
 from .state import RoomRow, Store
 
 log = logging.getLogger("matrixzero")
@@ -156,6 +157,7 @@ async def _amain(store: Store, commands: queue.Queue) -> None:
                     open_room = store.data.room_id if store.data.phase == "chat" else ""
                 if open_room in changed:
                     await _mark_read(client, store, open_room)
+                _track_own_devices(client, resp)
                 await _publish_keys(client, store)
                 await _advance_verification(client, store)
                 await _retry_locked(client, store, cache)
@@ -563,6 +565,7 @@ def _refresh_typing(store: Store, client) -> None:
 async def _connect(homeserver: str, user: str = "", device_id: str | None = None):
     from nio import AsyncClient, AsyncClientConfig
 
+    fix_nio_sas()
     config = AsyncClientConfig(store_sync_tokens=True, encryption_enabled=True)
     store = str(data_dir() / "store")
     os.makedirs(store, exist_ok=True)
@@ -615,18 +618,19 @@ def _is_error(resp) -> bool:
     return resp.__class__.__name__.endswith("Error")
 
 
-def sas_commitment(pubkey: str, content: dict) -> str:
-    """Unpadded base64 SHA-256 of the SAS public key plus the start content.
+def _track_own_devices(client, resp) -> None:
+    """Keep our own other sessions known.
 
-    FluffyChat checks this form. nio still sends the older hex digest, which
-    the other client rejects as a mismatched commitment.
+    nio only looks up people in encrypted rooms it has seen, so a new account
+    would have nothing to verify against.
     """
-    import base64
-    import hashlib
-
-    canonical = json.dumps(content, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    digest = hashlib.sha256(pubkey.encode() + canonical.encode()).digest()
-    return base64.b64encode(digest).decode("ascii").rstrip("=")
+    olm = getattr(client, "olm", None)
+    if olm is None:
+        return
+    changed = getattr(getattr(resp, "device_list", None), "changed", None) or []
+    if client.user_id in changed or not getattr(olm, "_mz_own_devices", False):
+        olm._mz_own_devices = True
+        olm.users_for_key_query.add(client.user_id)
 
 
 async def _publish_keys(client, store: Store) -> None:
@@ -867,6 +871,14 @@ def _attach_verify(client, store: Store) -> None:
             log.info("verification request %s from %s device %s", tx, event.sender, device)
             _show_verify_ask(store, tx, device)
             return
+        if (
+            isinstance(event, KeyVerificationStart)
+            and tx
+            and _known_device(client, event.sender, event.from_device) is None
+        ):
+            # nio has just dropped it. Handle it once we have the keys.
+            _olm_verify.append((event.sender, {"type": "m.key.verification.start", "content": content}))
+            return
         if isinstance(event, KeyVerificationStart) and tx and tx not in _incoming:
             device = getattr(event, "from_device", "") or ""
             _incoming[tx] = {
@@ -913,13 +925,31 @@ def _trimmed_event(sender: str, payload: dict) -> dict:
     return {"sender": payload.get("sender") or sender, "content": payload.get("content") or {}}
 
 
-def _consume_olm_verification(client, store: Store) -> None:
+def _known_device(client, user: str, device_id: str):
+    try:
+        return client.olm.device_store[user][device_id]
+    except Exception:
+        return None
+
+
+async def _learn_device(client, user: str, device_id: str) -> None:
+    if _known_device(client, user, device_id) is not None:
+        return
+    client.olm.users_for_key_query.add(user)
+    resp = await client.keys_query()
+    if _is_error(resp):
+        log.warning("key query failed: %s", getattr(resp, "message", resp))
+
+
+async def _consume_olm_verification(client, store: Store) -> None:
     if not _olm_verify:
         return
     batch = list(_olm_verify)
     _olm_verify.clear()
     for sender, payload in batch:
         try:
+            if payload.get("type") == "m.key.verification.start":
+                await _learn_device(client, sender, (payload.get("content") or {}).get("from_device") or "")
             _apply_olm_verification(client, store, sender, payload)
         except Exception:
             log.warning("verification event failed", exc_info=True)
@@ -955,7 +985,7 @@ def _apply_olm_verification(client, store: Store, sender: str, payload: dict) ->
         _receive_sas_key(client, sender, payload)
         return
     if kind == "m.key.verification.mac":
-        _receive_sas_mac(client, store, sender, payload)
+        _receive_sas_mac(client, sender, payload)
 
 
 def _sas_for(client, tx: str):
@@ -970,9 +1000,8 @@ def _begin_sas(client, store: Store, sender: str, payload: dict) -> None:
     tx = content.get("transaction_id") or ""
     device_id = content.get("from_device") or ""
     olm = client.olm
-    try:
-        device = olm.device_store[sender][device_id]
-    except Exception:
+    device = _known_device(client, sender, device_id)
+    if device is None:
         log.warning("verification start from an unknown device %s %s", sender, device_id)
         with store.lock:
             store.data.toast_msg("That device has no keys yet")
@@ -992,24 +1021,12 @@ def _begin_sas(client, store: Store, sender: str, payload: dict) -> None:
         log.warning("verification start was rejected: %s", sas.cancel_reason)
         client.outgoing_to_device_messages.append(sas.get_cancellation())
         return
-    sas.commitment = sas_commitment(sas.pubkey, content)
-    codes = content.get("message_authentication_codes") or []
-    # hkdf-hmac-sha256.v2 is the corrected MAC. The older name is the libolm
-    # base64 bug. FluffyChat uses the old bug unless we accept v2.
-    if "hkdf-hmac-sha256.v2" in codes:
-        sas.chosen_mac_method = "hkdf-hmac-sha256.v2"
-    log.info("verification mac methods %s, chose %s", codes, sas.chosen_mac_method)
     olm.key_verifications[tx] = sas
     pending = _incoming.get(tx)
     if pending and pending.get("accepted") and not pending.get("start_ok"):
-        message = sas.accept_verification()
-        # accept_verification() forces the old MAC name. Put v2 back if offered.
-        if "hkdf-hmac-sha256.v2" in codes:
-            sas.chosen_mac_method = "hkdf-hmac-sha256.v2"
-            message.content["message_authentication_code"] = sas.chosen_mac_method
-        client.outgoing_to_device_messages.append(message)
+        client.outgoing_to_device_messages.append(sas.accept_verification())
         pending["start_ok"] = True
-        log.info("queued verification accept %s", tx)
+        log.info("queued verification accept %s, mac %s", tx, sas.chosen_mac_method)
     elif pending is None:
         _incoming[tx] = {"sender": sender, "device": device_id, "accepted": False, "legacy": True}
         _show_verify_ask(store, tx, device_id)
@@ -1038,7 +1055,7 @@ def _receive_sas_key(client, sender: str, payload: dict) -> None:
         log.info("queued our verification key %s", tx)
 
 
-def _receive_sas_mac(client, store: Store, sender: str, payload: dict) -> None:
+def _receive_sas_mac(client, sender: str, payload: dict) -> None:
     from nio import KeyVerificationMac
 
     content = payload.get("content") or {}
@@ -1052,8 +1069,6 @@ def _receive_sas_mac(client, store: Store, sender: str, payload: dict) -> None:
         log.warning("could not read verification mac: %s", event)
         return
     log.info("verification mac from %s for keys %s", sender, sorted((getattr(event, "mac", None) or {}).keys()))
-    if sas.chosen_mac_method != "hkdf-hmac-sha256.v2" and sas.established_sas is not None:
-        sas.established_sas.calculate_mac = sas.established_sas.calculate_mac_invalid_base64
     sas.receive_mac_event(event)
     if sas.canceled:
         client.outgoing_to_device_messages.append(sas.get_cancellation())
@@ -1064,12 +1079,23 @@ def _receive_sas_mac(client, store: Store, sender: str, payload: dict) -> None:
             client.olm.verify_device(sas.other_olm_device)
         except Exception:
             log.warning("could not mark the device verified", exc_info=True)
-        from nio import ToDeviceMessage
 
+
+def _finish_verified(client, store: Store) -> None:
+    """Send "done" once both sides have confirmed, whichever was first.
+
+    nio never sends it, and the other client waits for it.
+    """
+    from nio import ToDeviceMessage
+
+    for tx, sas in list((getattr(client, "key_verifications", None) or {}).items()):
+        if not sas.verified or getattr(sas, "_mz_done", False):
+            continue
+        sas._mz_done = True
         client.outgoing_to_device_messages.append(
             ToDeviceMessage(
                 "m.key.verification.done",
-                sender,
+                sas.other_olm_device.user_id,
                 sas.other_olm_device.id,
                 {"transaction_id": tx},
             )
@@ -1117,7 +1143,7 @@ async def _flush_to_device(client) -> None:
 
 async def _advance_verification(client, store: Store) -> None:
     """Accept a start we already agreed to, then show the emoji."""
-    _consume_olm_verification(client, store)
+    await _consume_olm_verification(client, store)
     await _flush_to_device(client)
     sas_map = getattr(client, "key_verifications", None) or {}
     for tx, sas in list(sas_map.items()):
@@ -1156,6 +1182,7 @@ async def _advance_verification(client, store: Store) -> None:
                 }
             sas._mz_shown = True
             log.info("showing verification emoji for %s", tx)
+    _finish_verified(client, store)
     await _flush_to_device(client)
 
 
@@ -3137,4 +3164,7 @@ async def _verify_done(client, store, verify, confirm: bool) -> None:
             store.data.toast_msg(getattr(resp, "message", "Verification failed")[:70])
         return
     with store.lock:
-        store.data.toast_msg("Verified" if confirm else "Verification cancelled")
+        store.data.toast_msg("Waiting for the other device" if confirm else "Verification cancelled")
+    if confirm:
+        _finish_verified(client, store)
+        await _flush_to_device(client)

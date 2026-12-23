@@ -13,7 +13,7 @@ To build the package yourself on the Cardputer (Python 3.13, aarch64):
 ```sh
 git clone https://github.com/CardputerZero/AppBuilder.git ~/AppBuilder
 ~/AppBuilder/scripts/pack-deb.sh . --output-dir dist
-sudo apt install ./dist/matrixzero_1.0-1_arm64.deb
+sudo apt install ./dist/matrixzero_1.0.1-1_arm64.deb
 ```
 
 `packaging/build.sh` downloads matrix-nio, vodozemac and pycryptodome into `build/vendor`. Debian supplies everything else.

@@ -1,7 +1,6 @@
 import unittest
 
 from matrixzero.crosssign import decode_recovery_key, encode_recovery_key
-from matrixzero.engine import sas_commitment
 from matrixzero.status import bars_from_level, level_from_wireless
 from matrixzero.keys import decode
 from matrixzero.names import room_title
@@ -104,13 +103,6 @@ class NameTests(unittest.TestCase):
 
     def test_keeps_a_real_room_name(self):
         self.assertEqual(room_title("Admin Room", None, {}, "@me:a", "!r"), "Admin Room")
-
-
-class CommitmentTests(unittest.TestCase):
-    def test_commitment_is_unpadded_base64(self):
-        value = sas_commitment("abc", {"method": "m.sas.v1", "transaction_id": "1"})
-        self.assertEqual(len(value), 43)
-        self.assertNotIn("=", value)
 
 
 class BackupTests(unittest.TestCase):
@@ -266,6 +258,31 @@ class KeyTests(unittest.TestCase):
     def test_usb_punctuation(self):
         self.assertEqual(decode(51, False, False, False, False), ("char", ","))
         self.assertEqual(decode(2, True, False, False, False), ("char", "!"))
+
+
+class KeyboardTests(unittest.TestCase):
+    def test_keyboard_plugged_in_again_is_read(self):
+        import os
+        from unittest import mock
+
+        from matrixzero.keys import Keyboard
+
+        null = os.open("/dev/null", os.O_RDONLY)
+        self.addCleanup(os.close, null)
+        with (
+            mock.patch("matrixzero.keys.os.path.isdir", return_value=True),
+            mock.patch("matrixzero.keys.os.listdir", return_value=["event99"]),
+            mock.patch("matrixzero.keys.os.open", side_effect=lambda *_: os.dup(null)),
+        ):
+            keyboard = Keyboard("/nonexistent")
+            self.addCleanup(keyboard.close)
+            self.assertEqual(len(keyboard._fds), 1)
+            keyboard._scan()
+            self.assertEqual(len(keyboard._fds), 1)
+            keyboard._drop(keyboard._fds[0][0])
+            self.assertEqual(keyboard._fds, [])
+            keyboard._scan()
+            self.assertEqual(len(keyboard._fds), 1)
 
 
 if __name__ == "__main__":

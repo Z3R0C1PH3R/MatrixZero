@@ -8,7 +8,7 @@ rm -rf build/vendor
 mkdir -p build/vendor
 # Debian has nio 0.25 (libolm), no vodozemac, and pycryptodome only as Cryptodome.
 $PIP install --quiet --no-deps --only-binary=:all: --target build/vendor \
-    matrix-nio==0.26.0 vodozemac==0.10.0 "pycryptodome>=3.20"
+    matrix-nio==0.26.0 vodozemac==0.10.0 pycryptodome==4.6.0
 rm -rf build/vendor/bin
 find build/vendor -name __pycache__ -prune -exec rm -rf {} +
 python3 -m compileall -q matrixzero

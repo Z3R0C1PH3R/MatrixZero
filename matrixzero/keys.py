@@ -157,6 +157,7 @@ class Keyboard:
         self._esc_fired = False
         self._fds: list[tuple[int, bool]] = []
         self._known: set[str] = set()
+        self._paths: dict[int, str] = {}
         self._open()
         self._scan()
 
@@ -213,6 +214,7 @@ class Keyboard:
             cardputer = "tca8418" in label
             self._fds.append((fd, cardputer))
             self._known.add(real)
+            self._paths[fd] = real
 
     def _esc_held(self) -> list:
         if self._esc_at is not None and not self._esc_fired and time.monotonic() - self._esc_at >= ESC_HOLD:
@@ -248,6 +250,8 @@ class Keyboard:
 
     def _drop(self, fd: int) -> None:
         self._fds = [(open_fd, flag) for open_fd, flag in self._fds if open_fd != fd]
+        # A keyboard plugged in again gets the same name.
+        self._known.discard(self._paths.pop(fd, ""))
         try:
             os.close(fd)
         except OSError:
