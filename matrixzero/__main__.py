@@ -49,6 +49,13 @@ def _demo(which: str) -> State:
         st.carets = [10, 16, 6]
         st.field_i = 1
         return st
+    if which == "code":
+        from .engine import _qr_rows
+
+        uri = "https://account.matrix.org/link"
+        st.phase = "login"
+        st.login_code = {"uri": uri, "user_code": "H7KQ2M", "qr": _qr_rows(uri), "until": time.monotonic() + 1200}
+        return st
     if which == "chat":
         st.phase = "chat"
         st.title = "General"
@@ -73,7 +80,7 @@ def _demo(which: str) -> State:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Matrix client for the Cardputer Zero")
-    parser.add_argument("--demo", choices=("login", "rooms", "chat"), help="draw a sample screen and exit")
+    parser.add_argument("--demo", choices=("login", "code", "rooms", "chat"), help="draw a sample screen and exit")
     parser.add_argument("--shot", type=Path, help="also write a PNG of the first frame")
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)

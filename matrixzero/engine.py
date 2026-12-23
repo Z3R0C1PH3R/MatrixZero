@@ -12,6 +12,7 @@ import re
 import time
 from pathlib import Path
 
+from . import oauth
 from .cache import MessageCache
 from .names import room_title
 from .parse import Line, apply_event, display_localpart, media_label, sorted_lines
@@ -74,6 +75,8 @@ async def _amain(store: Store, commands: queue.Queue) -> None:
             saved = json.loads(session_path.read_text(encoding="utf-8"))
             client = await _connect(saved["homeserver"], saved["user_id"], saved.get("device_id"))
             client.restore_login(saved["user_id"], saved["device_id"], saved["access_token"])
+            if saved.get("oauth"):
+                _keep_fresh(client, saved["oauth"], store, session_path, saved["homeserver"])
             _attach_verify(client, store)
             await _load_local(client)
             with store.lock:
@@ -164,6 +167,8 @@ async def _amain(store: Store, commands: queue.Queue) -> None:
                 if member_budget["n"] < 12:
                     await _fill_members(client, cache, member_budget)
                     _refresh_rooms(store, client, cache)
+            except oauth.SessionEnded:
+                await asyncio.sleep(0.2)
             except Exception as exc:
                 log.warning("sync failed: %s", exc)
                 with store.lock:
@@ -177,6 +182,7 @@ async def _amain(store: Store, commands: queue.Queue) -> None:
 
     sync_task = asyncio.create_task(sync_loop())
     background: set[asyncio.Task] = set()
+    code_task: asyncio.Task | None = None
 
     async def in_background(name, payload, current):
         try:
@@ -196,15 +202,31 @@ async def _amain(store: Store, commands: queue.Queue) -> None:
             except queue.Empty:
                 continue
             name, payload = item
+            if name in ("login_code", "login_code_cancel"):
+                # Waits for minutes, so it cannot hold up the other commands.
+                if code_task is not None:
+                    code_task.cancel()
+                code_task = None
+                if name == "login_code":
+                    code_task = asyncio.create_task(_login_code(payload, store, session_path, commands))
+                continue
+            if name == "login_code_done":
+                if client is not None:
+                    await client.close()
+                client = payload["client"]
+                continue
             if name in SLOW_COMMANDS and client is not None:
                 task = asyncio.create_task(in_background(name, payload, client))
                 background.add(task)
                 task.add_done_callback(background.discard)
                 continue
             try:
+                before = client
                 client = await _handle(
                     name, payload, client, store, session_path, back_tokens, live_tokens, verify, cache
                 )
+                if name == "login" and before is not None:
+                    await before.close()
             except Exception as exc:
                 log.exception("command %s failed", name)
                 with store.lock:
@@ -213,12 +235,15 @@ async def _amain(store: Store, commands: queue.Queue) -> None:
                     store.data.toast_msg(str(exc)[:70])
     finally:
         sync_task.cancel()
+        if code_task is not None:
+            code_task.cancel()
         for task in background:
             task.cancel()
         await _stop_capture()
         await _end_process(_player.get("proc"), 1.0)
         if client is not None:
             try:
+                await oauth.settle(client)
                 await client.close()
             except Exception:
                 log.debug("close failed", exc_info=True)
@@ -610,8 +635,40 @@ def _save_session(path: Path, homeserver: str, client) -> None:
         "device_id": client.device_id,
         "access_token": client.access_token,
     }
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    os.chmod(path, 0o600)
+    auth = getattr(client, "_mz_oauth", None)
+    if auth:
+        payload["oauth"] = auth
+    # Never leave half a file: the only copy of a renewed token is in here.
+    part = path.with_suffix(".part")
+    part.unlink(missing_ok=True)
+    with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(part, path)
+
+
+def _keep_fresh(client, auth: dict, store: Store, session_path: Path, homeserver: str) -> None:
+    def ended() -> None:
+        session_path.unlink(missing_ok=True)
+        _show_login(store, "Signed out by the server")
+
+    oauth.keep_fresh(client, auth, lambda: _save_session(session_path, homeserver, client), ended)
+
+
+def _show_login(store: Store, status: str) -> None:
+    with store.lock:
+        store.data.phase = "login"
+        store.data.busy = False
+        store.data.modal = None
+        store.data.help = False
+        store.data.me = ""
+        store.data.room_id = ""
+        store.data.rooms = []
+        store.data.lines = []
+        store.data.status = status
+        store.data.fields[2] = ""
+        store.data.carets[2] = 0
 
 
 def _is_error(resp) -> bool:
@@ -759,20 +816,21 @@ async def _handle(name, payload, client, store, session_path, back_tokens, live_
     elif name == "image":
         await _show_image(client, store, payload["room_id"], payload["event_id"])
     elif name == "logout":
+        auth = getattr(client, "_mz_oauth", None)
+        if auth:
+            # The sync still running must not try to renew a revoked token.
+            await oauth.settle(client)
+            auth["ended"] = True
+        session_path.unlink(missing_ok=True)
+        _show_login(store, "Signed out")
         try:
-            await client.logout()
+            if auth:
+                await oauth.revoke(auth, client.access_token)
+            else:
+                await client.logout()
         except Exception:
             log.info("logout request failed", exc_info=True)
-        session_path.unlink(missing_ok=True)
         await client.close()
-        with store.lock:
-            store.data.phase = "login"
-            store.data.me = ""
-            store.data.rooms = []
-            store.data.lines = []
-            store.data.status = "Signed out"
-            store.data.fields[2] = ""
-            store.data.carets[2] = 0
         return None
     elif name == "verify_self":
         await _verify_self(client, store)
@@ -799,9 +857,14 @@ async def _login(payload, store, session_path):
     resp = await client.login(password, device_name="MatrixZero")
     if _is_error(resp):
         message = getattr(resp, "message", None) or str(resp)
+        no_password = not await _takes_password(client)
         await client.close()
+        if no_password:
+            message = "No passwords here. Use another device."
         with store.lock:
             store.data.busy = False
+            if no_password:
+                store.data.field_i = 3
             store.data.status = message[:80]
             store.data.toast_msg(message[:70])
         return None
@@ -817,6 +880,119 @@ async def _login(payload, store, session_path):
         store.data.carets[2] = 0
         store.data.toast_msg("Signed in")
     return client
+
+
+async def _takes_password(client) -> bool:
+    try:
+        info = await client.login_info()
+        return _is_error(info) or "m.login.password" in info.flows
+    except Exception:
+        return True
+
+
+async def _login_code(payload, store: Store, session_path: Path, commands: queue.Queue) -> None:
+    """Show a code, wait until it is approved elsewhere, then hand over a client."""
+
+    def show(**code) -> None:
+        with store.lock:
+            if store.data.login_code is not None:
+                store.data.login_code = code
+
+    client = token = None
+    try:
+        homeserver = await _resolve_homeserver(payload.get("homeserver") or "", payload.get("user") or "")
+        device_id = oauth.new_device_id()
+        async with oauth._http() as http:
+            meta = await oauth.discover(http, homeserver)
+            client_id = await oauth.register(http, meta)
+            code = await oauth.start(http, meta, client_id, device_id)
+            link = code.get("verification_uri_complete") or code["verification_uri"]
+            show(
+                uri=code["verification_uri"],
+                user_code=code["user_code"],
+                qr=_qr_rows(link),
+                until=time.monotonic() + float(code.get("expires_in") or 1200),
+            )
+            log.info("waiting for approval on another device")
+            token = await oauth.wait(http, meta, client_id, code)
+        show()
+        auth = oauth.session_from(meta, client_id, token)
+        user_id = await _whoami(homeserver, token["access_token"])
+        client = await _connect(homeserver, user_id, device_id)
+        client.restore_login(user_id, device_id, token["access_token"])
+        _keep_fresh(client, auth, store, session_path, homeserver)
+        _attach_verify(client, store)
+        with store.lock:
+            if store.data.login_code is None:
+                raise asyncio.CancelledError
+            _save_session(session_path, homeserver, client)
+            store.data.login_code = None
+            store.data.me = user_id
+            store.data.device_id = device_id
+            store.data.phase = "rooms"
+            store.data.busy = False
+            store.data.syncing = True
+            store.data.status = "Syncing"
+            store.data.toast_msg("Signed in")
+            commands.put(("login_code_done", {"client": client}))
+    except asyncio.CancelledError:
+        # Approved at the moment it was cancelled: do not leave a session behind.
+        if token:
+            await asyncio.shield(_drop_login(client, oauth.session_from(meta, client_id, token), token))
+        raise
+    except Exception as exc:
+        log.warning("sign-in with another device failed: %s", exc)
+        if token:
+            await _drop_login(client, oauth.session_from(meta, client_id, token), token)
+        message = str(exc) if isinstance(exc, oauth.OAuthError) else "Could not reach the server"
+        with store.lock:
+            if store.data.login_code is not None:
+                store.data.login_code = None
+                store.data.busy = False
+                store.data.status = message[:80]
+        return
+    log.info("signed in with another device")
+    try:
+        await client.update_device(device_id, {"display_name": "MatrixZero"})
+    except Exception:
+        log.info("could not name the device", exc_info=True)
+
+
+async def _drop_login(client, auth: dict, token: dict) -> None:
+    try:
+        await oauth.revoke(auth, token["access_token"])
+        if client is not None:
+            await client.close()
+    except Exception:
+        log.info("could not revoke the unused sign-in", exc_info=True)
+
+
+async def _whoami(homeserver: str, access_token: str) -> str:
+    async with oauth._http() as http:
+        for last in (False, False, True):
+            try:
+                async with http.get(
+                    homeserver + "/_matrix/client/v3/account/whoami",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                ) as response:
+                    user_id = (await oauth._read(response)).get("user_id")
+                if user_id:
+                    return str(user_id)
+            except Exception:
+                if last:
+                    raise
+            await asyncio.sleep(2)
+    raise oauth.OAuthError("The server did not accept the sign-in")
+
+
+def _qr_rows(text: str) -> list[bytes]:
+    try:
+        import segno
+
+        return [bytes(row) for row in segno.make(text, error="l", micro=False).matrix]
+    except Exception:
+        log.warning("could not make a QR code", exc_info=True)
+        return []
 
 
 # Requests aimed at this device. FluffyChat sends them inside Olm,
@@ -2324,30 +2500,17 @@ async def _show_info(client, store, room_id: str, cache: MessageCache) -> None:
 
 
 async def _matrix_json(client, method: str, path: str, body: dict | None = None):
-    import aiohttp
-
-    base = str(client.homeserver).rstrip("/")
     headers = {
         "Authorization": f"Bearer {client.access_token}",
         "Content-Type": "application/json",
     }
-    session = getattr(client, "client_session", None)
-    own = session is None or getattr(session, "closed", False)
-    if own:
-        session = aiohttp.ClientSession()
-    try:
-        request = {"headers": headers}
-        if body is not None:
-            request["json"] = body
-        async with session.request(method, base + path, **request) as response:
-            try:
-                data = await response.json(content_type=None)
-            except Exception:
-                data = {"error": await response.text()}
-            return response.status, data
-    finally:
-        if own:
-            await session.close()
+    response = await client.send(method, path, None if body is None else json.dumps(body), headers)
+    async with response:
+        try:
+            data = await response.json(content_type=None)
+        except Exception:
+            data = {"error": await response.text()}
+        return response.status, data
 
 
 async def _cross_check(client, store) -> None:
@@ -2372,6 +2535,13 @@ async def _cross_check(client, store) -> None:
                 "i": 0,
                 "secret": True,
                 "hint": "Signs this device and unlocks older messages.",
+            }
+        elif getattr(client, "_mz_oauth", None):
+            store.data.modal = {
+                "type": "confirm",
+                "title": "Set up verification?",
+                "body": "Creates cross-signing. Only if no other device has it.",
+                "purpose": "cross_create",
             }
         else:
             store.data.modal = {

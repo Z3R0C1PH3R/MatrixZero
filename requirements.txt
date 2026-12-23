@@ -3,3 +3,4 @@ aiohttp>=3.10
 cryptography>=42
 pycryptodome>=3.20
 
+segno>=1.6

@@ -35,6 +35,7 @@ class State:
     fields: list[str] = field(default_factory=lambda: ["matrix.org", "", ""])
     field_i: int = 0
     carets: list[int] = field(default_factory=lambda: [10, 0, 0])
+    login_code: dict | None = None  # empty while the server is asked for a code
     rooms: list[RoomRow] = field(default_factory=list)
     cursor: int = 0
     filter: str = ""

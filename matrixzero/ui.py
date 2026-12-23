@@ -181,6 +181,9 @@ def _footer(draw, font, st: State) -> None:
     labels = _action_labels(st)
     if labels:
         _actions(draw, font, labels)
+    elif st.phase == "login" and st.login_code is not None:
+        left = int(max(0, st.login_code.get("until", 0) - time.monotonic()))
+        _hint(draw, font, f"waiting {left // 60}:{left % 60:02d}    esc cancel" if left else "esc cancel")
     elif st.phase == "login":
         _hint(draw, font, st.status or "tab next    enter sign in", WARN if st.status else DIM)
     elif st.composer_on:
@@ -230,15 +233,15 @@ def _toast(draw, font, st: State) -> None:
     _text(draw, (x + 6, top + 1), msg, font=font, fill=WARN)
 
 
-def _field(draw, font, y: int, label: str, value: str, secret: bool, active: bool, caret: int) -> None:
-    _text(draw, (8, y), label, font=font, fill=DIM if not active else ACCENT)
-    draw.rectangle((8, y + 14, 312, y + 32), fill=FIELD, outline=ACCENT if active else LINE)
+def _field(draw, font, small, y: int, label: str, value: str, secret: bool, active: bool, caret: int) -> None:
+    _text(draw, (8, y + 4), label, font=small, fill=DIM if not active else ACCENT)
+    draw.rectangle((94, y, 312, y + 22), fill=FIELD, outline=ACCENT if active else LINE)
     shown_src = "•" * len(value) if secret else value
     # caret index is in real chars; bullets are 1:1
-    shown, cx = fit_cursor(draw, shown_src, caret if active else len(shown_src), font, 292)
-    _text(draw, (12, y + 16), shown, font=font, fill=FG)
+    shown, cx = fit_cursor(draw, shown_src, caret if active else len(shown_src), font, 206)
+    _text(draw, (98, y + 2), shown, font=font, fill=FG)
     if active and int(time.time() * 2) % 2 == 0:
-        draw.line((12 + cx, y + 17, 12 + cx, y + 29), fill=ACCENT)
+        draw.line((98 + cx, y + 4, 98 + cx, y + 18), fill=ACCENT)
 
 
 def render(st: State, screen) -> object:
@@ -317,14 +320,18 @@ def _large_font():
 
 
 def _draw_login(draw, font, small, st: State) -> None:
+    if st.login_code is not None:
+        _draw_login_code(draw, font, small, st.login_code)
+        return
     _bar(draw, font, small, "MatrixZero")
     labels = ("homeserver", "username", "password")
     secrets = (False, False, True)
-    y = 22
+    y = 29
     for i, label in enumerate(labels):
         _field(
             draw,
             font,
+            small,
             y,
             label,
             st.fields[i],
@@ -332,8 +339,60 @@ def _draw_login(draw, font, small, st: State) -> None:
             st.field_i == i,
             st.carets[i],
         )
-        y += 38
-    return
+        y += 27
+    active = st.field_i == 3
+    draw.rectangle((8, y + 4, 312, y + 28), fill=SELECT if active else BG, outline=ACCENT if active else LINE)
+    label = "Sign in with another device"
+    _text(draw, ((W - text_width(draw, label, font)) // 2, y + 7), label, font=font, fill=FG if active else DIM)
+
+
+def _draw_login_code(draw, font, small, code: dict) -> None:
+    _bar(draw, font, small, "Sign in")
+    if not code.get("user_code"):
+        _spinner(draw, W // 2 - 6, 64)
+        label = "Asking the server"
+        _text(draw, ((W - text_width(draw, label, font)) // 2, 88), label, font=font, fill=DIM)
+        return
+    x = 10
+    rows = code.get("qr") or []
+    if rows:
+        x += _draw_qr(draw, rows, 0, STATUS + 1, FOOTER - STATUS - 1)
+    width = W - x - 6
+    _text(draw, (x, 28), "Scan this, or open" if x > 10 else "On another device, open", font=small, fill=DIM)
+    y = 45
+    for line in _break(draw, code["uri"].removeprefix("https://"), small, width)[:3]:
+        _text(draw, (x, y), line, font=small, fill=ACCENT)
+        y += 15
+    _text(draw, (x, y + 4), "and enter this code", font=small, fill=DIM)
+    big = _large_font()
+    _text(draw, (x, y + 20), code["user_code"], font=big if text_width(draw, code["user_code"], big) <= width else font, fill=FG)
+
+
+def _draw_qr(draw, rows: list[bytes], x: int, y: int, size: int) -> int:
+    """Draw a QR code with its white margin. Returns the width used."""
+    cells = len(rows) + 8
+    scale = size // cells
+    if scale < 2:
+        return 0
+    side = cells * scale
+    y += (size - side) // 2
+    draw.rectangle((x, y, x + side - 1, y + side - 1), fill=(255, 255, 255))
+    for row, line in enumerate(rows, 4):
+        for column, dark in enumerate(line, 4):
+            if dark:
+                left, top = x + column * scale, y + row * scale
+                draw.rectangle((left, top, left + scale - 1, top + scale - 1), fill=(0, 0, 0))
+    return side
+
+
+def _break(draw, text: str, font, width: int) -> list[str]:
+    """Split an address anywhere it has to be split."""
+    lines = [""]
+    for char in text:
+        if text_width(draw, lines[-1] + char, font) > width:
+            lines.append("")
+        lines[-1] += char
+    return lines
 
 
 def _spinner(draw, x: int, y: int) -> None:
@@ -814,14 +873,21 @@ def _on_action(st: State, number: str, commands) -> None:
 
 
 def _on_login(st: State, action, commands) -> None:
+    if st.login_code is not None:
+        if action == "esc":
+            st.login_code = None
+            st.busy = False
+            st.status = ""
+            commands.put(("login_code_cancel", {}))
+        return
     if action == "esc":
         st.toast_msg("Hold esc to leave")
         return
     if action == "tab" or action == "down":
-        st.field_i = (st.field_i + 1) % 3
+        st.field_i = (st.field_i + 1) % 4
         return
     if action == "up":
-        st.field_i = (st.field_i - 1) % 3
+        st.field_i = (st.field_i - 1) % 4
         return
     if action == "enter":
         if st.field_i < 2:
@@ -830,8 +896,15 @@ def _on_login(st: State, action, commands) -> None:
         if st.busy:
             return
         st.busy = True
+        if st.field_i == 3:
+            st.status = ""
+            st.login_code = {}
+            commands.put(("login_code", {"homeserver": st.fields[0], "user": st.fields[1]}))
+            return
         st.status = "Signing in"
         commands.put(("login", {"homeserver": st.fields[0], "user": st.fields[1], "password": st.fields[2]}))
+        return
+    if st.field_i == 3:
         return
     text, index = _edit(st.fields[st.field_i], st.carets[st.field_i], action)
     st.fields[st.field_i] = text
@@ -1258,6 +1331,8 @@ def _on_modal(st: State, action, commands) -> None:
                 commands.put(("leave", {"room_id": st.room_id}))
             elif purpose == "logout":
                 commands.put(("logout", {}))
+            elif purpose == "cross_create":
+                commands.put(("cross_create", {}))
             elif purpose == "encrypt":
                 commands.put(("encrypt", {"room_id": st.room_id}))
             return
